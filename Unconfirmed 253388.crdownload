@@ -1,0 +1,235 @@
+import os
+from datetime import datetime
+from urllib.parse import quote
+
+import pandas as pd
+import requests
+import streamlit as st
+from PIL import Image, ImageDraw
+
+st.set_page_config(page_title="Smart Fire Detection & Alarm System", page_icon="🔥", layout="wide")
+
+def secret(name, default=""):
+    try:
+        return str(st.secrets.get(name, os.getenv(name, default)) or default)
+    except Exception:
+        return os.getenv(name, default)
+
+ROBOFLOW_API_KEY = secret("ROBOFLOW_API_KEY")
+ROBOFLOW_MODEL_ID = secret("ROBOFLOW_MODEL_ID")  # e.g. fire-smoke-detection/1
+TWILIO_ACCOUNT_SID = secret("TWILIO_ACCOUNT_SID")
+TWILIO_AUTH_TOKEN = secret("TWILIO_AUTH_TOKEN")
+TWILIO_FROM_NUMBER = secret("TWILIO_FROM_NUMBER")
+
+st.title("🔥 Smart Fire Detection and Alarm System")
+st.caption("Fire and smoke detection • Camera monitoring • Emergency notifications")
+st.warning(
+    "SAFETY NOTICE: This is a demonstration application, not a certified life-safety system. "
+    "Do not rely on it as the only fire alarm or emergency communication method. "
+    "Keep approved smoke alarms, fire-safety equipment and emergency procedures in place."
+)
+
+with st.sidebar:
+    st.header("System status")
+    st.write("AI model:", "🟢 Configured" if ROBOFLOW_API_KEY and ROBOFLOW_MODEL_ID else "🔴 Not configured")
+    sms_ready = all([TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER])
+    st.write("SMS gateway:", "🟢 Configured" if sms_ready else "🟠 Not configured")
+    st.caption("Add credentials in Streamlit Cloud → App settings → Secrets.")
+
+def detect(image: Image.Image):
+    """Submit an image to a Roboflow Hosted Inference object-detection model."""
+    if not ROBOFLOW_API_KEY or not ROBOFLOW_MODEL_ID:
+        return None, "Configure ROBOFLOW_API_KEY and ROBOFLOW_MODEL_ID in Streamlit Secrets."
+    import io
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, format="JPEG", quality=85)
+    try:
+        response = requests.post(
+            f"https://detect.roboflow.com/{ROBOFLOW_MODEL_ID}",
+            params={"api_key": ROBOFLOW_API_KEY, "confidence": 40, "overlap": 30},
+            data=buffer.getvalue(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        return response.json(), None
+    except requests.RequestException as exc:
+        return None, f"Detection request failed: {exc}"
+    except ValueError:
+        return None, "The detection service returned an invalid response."
+
+def fire_smoke_predictions(predictions):
+    terms = ("fire", "flame", "smoke")
+    return [p for p in predictions if any(t in str(p.get("class", "")).lower() for t in terms)]
+
+def annotate(image, predictions):
+    output = image.convert("RGB").copy()
+    draw = ImageDraw.Draw(output)
+    width, height = output.size
+    for p in predictions:
+        try:
+            x, y = float(p["x"]), float(p["y"])
+            w, h = float(p["width"]), float(p["height"])
+            box = (max(0, x-w/2), max(0, y-h/2), min(width, x+w/2), min(height, y+h/2))
+            label = str(p.get("class", "object"))
+            confidence = float(p.get("confidence", 0))
+            draw.rectangle(box, outline="red", width=4)
+            draw.text((box[0], max(0, box[1]-18)), f"{label} {confidence:.0%}", fill="red")
+        except (KeyError, TypeError, ValueError):
+            continue
+    return output
+
+def send_sms(number, message):
+    if not all([TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER]):
+        return False, "SMS is not configured. Add Twilio credentials in Streamlit Secrets."
+    if not number.strip():
+        return False, "No recipient number supplied."
+    try:
+        response = requests.post(
+            f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json",
+            data={"From": TWILIO_FROM_NUMBER, "To": number.strip(), "Body": message},
+            auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
+            timeout=20,
+        )
+        response.raise_for_status()
+        return True, f"SMS accepted for {number}."
+    except requests.RequestException as exc:
+        return False, f"SMS failed: {exc}"
+
+def record(source, predictions):
+    fire_items = fire_smoke_predictions(predictions)
+    status = "Potential fire/smoke detected" if fire_items else "No fire/smoke class detected"
+    st.session_state.history.insert(0, {
+        "Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "Source": source,
+        "Status": status,
+        "Detections": ", ".join(str(p.get("class", "unknown")) for p in predictions) or "None",
+    })
+    return fire_items
+
+if "history" not in st.session_state:
+    st.session_state.history = []
+
+live_tab, image_tab, alerts_tab, history_tab = st.tabs(
+    ["📹 Camera monitoring", "🖼️ Image detection", "🚨 Alerts & contacts", "📋 History"]
+)
+
+with live_tab:
+    st.subheader("Camera monitoring")
+    st.write(
+        "Capture a frame from your device camera and run the AI detector. "
+        "The camera widget captures snapshots, not a continuous video stream."
+    )
+    camera = st.camera_input("Capture camera frame")
+    if camera:
+        frame = Image.open(camera).convert("RGB")
+        if st.button("Analyse camera frame", type="primary"):
+            with st.spinner("Checking frame for fire and smoke..."):
+                result, error = detect(frame)
+            if error:
+                st.error(error)
+            else:
+                predictions = result.get("predictions", [])
+                alerts = record("Camera snapshot", predictions)
+                st.image(annotate(frame, predictions), caption="Detection results", use_container_width=True)
+                if alerts:
+                    st.error("Potential fire or smoke detected. Follow your emergency procedure.")
+                else:
+                    st.success("No fire/smoke class identified in this frame.")
+                if predictions:
+                    st.dataframe(pd.DataFrame(predictions), use_container_width=True)
+
+with image_tab:
+    st.subheader("Upload an image")
+    uploaded = st.file_uploader("Choose a JPG, JPEG or PNG image", type=["jpg", "jpeg", "png"])
+    if uploaded:
+        image = Image.open(uploaded).convert("RGB")
+        st.image(image, caption="Image selected", use_container_width=True)
+        if st.button("Run AI detection", type="primary"):
+            with st.spinner("Analysing image..."):
+                result, error = detect(image)
+            if error:
+                st.error(error)
+            else:
+                predictions = result.get("predictions", [])
+                alerts = record("Uploaded image", predictions)
+                st.image(annotate(image, predictions), caption="Detection results", use_container_width=True)
+                if alerts:
+                    st.error("Potential fire or smoke detected.")
+                else:
+                    st.success("No fire/smoke class identified in this image.")
+                if predictions:
+                    st.dataframe(pd.DataFrame(predictions), use_container_width=True)
+
+with alerts_tab:
+    st.subheader("Emergency notification contacts")
+    st.info(
+        "Enter the owner and fire department numbers to send a test alert. "
+        "Numbers should use international format, for example +2547XXXXXXXX."
+    )
+    owner_phone = st.text_input("Owner / responsible person's phone number")
+    fire_phone = st.text_input("Fire department phone number")
+    department_email = st.text_input("Official fire department email address")
+    site = st.text_input("Building / site location")
+    message = st.text_area(
+        "Alert message",
+        value=(
+            "FIRE/SMOKE ALERT: The Smart Fire Detection System has identified a potential "
+            "fire or smoke event. Please investigate immediately. If there is danger, "
+            "evacuate and contact emergency services."
+        ),
+        height=110,
+    )
+    if st.button("Send test alert to owner and fire department", type="primary"):
+        full_message = f"{message}\nSite: {site or 'Not provided'}\nTime: {datetime.now():%Y-%m-%d %H:%M:%S}"
+        recipients = [("Owner", owner_phone), ("Fire department", fire_phone)]
+        sent_any = False
+        for label, number in recipients:
+            if number.strip():
+                ok, detail = send_sms(number, full_message)
+                (st.success if ok else st.error)(f"{label}: {detail}")
+                sent_any = True
+        if not sent_any:
+            st.warning("Enter at least one phone number.")
+    if department_email:
+        subject = quote("Potential fire or smoke alert")
+        body = quote(f"{message}\nSite: {site or 'Not provided'}")
+        st.markdown(f"[Open a prepared email to the fire department](mailto:{department_email}?subject={subject}&body={body})")
+        st.caption("The email link opens your mail application; it does not send email automatically.")
+
+with history_tab:
+    st.subheader("Detection history")
+    if st.session_state.history:
+        df = pd.DataFrame(st.session_state.history)
+        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.download_button("Download history as CSV", df.to_csv(index=False).encode("utf-8"),
+                           "fire_detection_history.csv", "text/csv")
+        if st.button("Clear history"):
+            st.session_state.history = []
+            st.rerun()
+    else:
+        st.info("No detection records in this session yet.")
+
+st.divider()
+st.subheader("Deployment instructions")
+st.markdown(
+    """
+1. Upload `app.py` and `requirements.txt` to the root of your GitHub repository.
+2. Create a Streamlit Community Cloud app from that repository and set the main file to `app.py`.
+3. Add your API credentials in Streamlit app settings under **Secrets**. Never commit secrets to GitHub.
+4. Configure a Roboflow object-detection model trained with class labels such as `fire` and `smoke`.
+5. Configure a Twilio account and verified/supported sender number for SMS delivery.
+6. Test thoroughly with safe sample images and verify every contact before demonstrating.
+
+**Important:** This starter version runs AI inference on uploaded images and camera snapshots. It does not yet continuously analyse a live video stream or automatically send alerts when the camera detects fire. Continuous live-video inference requires a WebRTC video component and a tested frame-processing/alert service.
+"""
+)
+st.code(
+    """ROBOFLOW_API_KEY = "your_roboflow_api_key"
+ROBOFLOW_MODEL_ID = "your-project-name/1"
+
+TWILIO_ACCOUNT_SID = "your_twilio_account_sid"
+TWILIO_AUTH_TOKEN = "your_twilio_auth_token"
+TWILIO_FROM_NUMBER = "+1XXXXXXXXXX" """,
+    language="toml",
+)
